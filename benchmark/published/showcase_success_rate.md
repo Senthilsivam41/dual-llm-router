@@ -1,5 +1,5 @@
 # Showcase success rate
 
-Verified in 8 of 10 live showcase runs.
+Verified in 9 of 11 live showcase runs.
 
 This file is refreshed by the weekly job. It does not replace the committed sample under `examples/issue_to_fix/recorded/`.

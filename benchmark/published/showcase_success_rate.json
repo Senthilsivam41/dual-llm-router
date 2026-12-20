@@ -59,8 +59,14 @@
       "verified": true,
       "attempts": 1,
       "cost_usd": 0.002067
+    },
+    {
+      "at": "2026-12-20T07:48:43Z",
+      "verified": true,
+      "attempts": 1,
+      "cost_usd": 0.003575
     }
   ],
-  "verified": 8,
-  "total": 10
+  "verified": 9,
+  "total": 11
 }
