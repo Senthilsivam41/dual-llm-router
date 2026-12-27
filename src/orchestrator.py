@@ -4,6 +4,12 @@ from typing import Any, Callable, Dict, Optional
 
 from .agents import PlannerAgent, ExecutorAgent
 from .agents.planner import build_planner_user_message
+from .execution.checkpoint import (
+    clear_checkpoint,
+    load_checkpoint,
+    save_checkpoint,
+    workspace_hash,
+)
 from .schemas.task_spec import TaskSpec
 from .utils.metrics import MetricsLogger
 from .verification.cross_check import (
@@ -62,9 +68,27 @@ class DualLLMRouterOrchestrator:
         if seed_files:
             write_seed_files(workspace, seed_files)
 
+        clear_checkpoint(self.executor.workspace_root)
         planned = self.plan_task(user_prompt, issue_text=issue_text, metrics_logger=metrics_logger)
         if planned.get("status") == "planning_failed":
+            save_checkpoint(
+                self.executor.workspace_root,
+                {
+                    "boundary": "planning_failed",
+                    "status": "planning_failed",
+                    "user_prompt": user_prompt,
+                    "task_spec": None,
+                    "error": planned.get("error"),
+                },
+            )
             return planned
+        self._checkpoint_plan(
+            user_prompt=user_prompt,
+            issue_text=issue_text,
+            execute_tools=execute_tools,
+            max_iterations=max_iterations,
+            planned=planned,
+        )
         result = self.execute_plan(
             planned["task_spec_model"],
             execute_tools=execute_tools,
@@ -72,6 +96,80 @@ class DualLLMRouterOrchestrator:
             metrics_logger=metrics_logger,
         )
         return {**result, **{k: v for k, v in planned.items() if k.startswith("planner_")}}
+
+    def resume(self) -> Dict[str, Any]:
+        """Continue a run from the last durable execution checkpoint."""
+        record = load_checkpoint(self.executor.workspace_root)
+        if record.get("boundary") == "planning_failed" or not record.get("task_spec"):
+            raise ValueError("No resumable execution checkpoint")
+        metrics_logger = MetricsLogger()
+        self.metrics_logger = metrics_logger
+        current_hash = workspace_hash(self.executor.workspace_root)
+        if (
+            record.get("boundary") == "verification_finished"
+            and record.get("status") == "completed"
+            and record.get("workspace_hash") == current_hash
+        ):
+            executor_result = dict(record.get("executor_result") or {})
+            executor_result.setdefault("attempts", record.get("attempts") or [])
+            return {
+                "status": "completed",
+                "task_spec": record["task_spec"],
+                "executor_result": executor_result,
+                "iterations": record.get("iterations") or 1,
+                "metrics": record.get("metrics") or metrics_logger.summary(),
+                "planner_attempts": record.get("planner_attempts"),
+                "planner_accuracy": record.get("planner_accuracy"),
+                "planner_disagreements": record.get("planner_disagreements") or [],
+            }
+        task_spec = TaskSpec.model_validate(record["task_spec"])
+        max_iterations = int(record.get("max_iterations") or 1)
+        completed_iterations = int(record.get("iterations") or 0)
+        prior_attempt = None
+        start_iteration = 1
+        if (
+            record.get("boundary") == "verification_finished"
+            and record.get("status") == "completed"
+        ):
+            start_iteration = 1
+        elif record.get("boundary") == "executor_attempt_finished":
+            start_iteration = max(completed_iterations, 1)
+            if record.get("workspace_hash") == current_hash:
+                prior_attempt = {
+                    "execution_plan": record.get("execution_plan") or {},
+                    "tool_results": record.get("tool_results") or [],
+                }
+        elif record.get("boundary") == "verification_finished":
+            start_iteration = completed_iterations + 1
+        if start_iteration > max_iterations:
+            executor_result = dict(record.get("executor_result") or {})
+            executor_result.setdefault("attempts", record.get("attempts") or [])
+            return {
+                "status": "failed",
+                "task_spec": record["task_spec"],
+                "executor_result": executor_result,
+                "iterations": completed_iterations,
+                "metrics": metrics_logger.summary(),
+                "planner_attempts": record.get("planner_attempts"),
+                "planner_accuracy": record.get("planner_accuracy"),
+                "planner_disagreements": record.get("planner_disagreements") or [],
+            }
+        result = self.execute_plan(
+            task_spec,
+            execute_tools=bool(record.get("execute_tools", True)),
+            max_iterations=max_iterations,
+            metrics_logger=metrics_logger,
+            initial_feedback=record.get("feedback"),
+            resume_attempt=True,
+            start_iteration=start_iteration,
+            prior_attempt=prior_attempt,
+        )
+        planner_fields = {
+            key: record[key]
+            for key in ("planner_attempts", "planner_accuracy", "planner_disagreements")
+            if key in record
+        }
+        return {**result, **planner_fields}
 
     def execute_plan(
         self,
@@ -82,17 +180,25 @@ class DualLLMRouterOrchestrator:
         metrics_logger: MetricsLogger | None = None,
         initial_feedback: str | None = None,
         feedback_builder: Callable[[str, Dict[str, Any]], str] = build_executor_feedback,
+        resume_attempt: bool = False,
+        start_iteration: int = 1,
+        prior_attempt: Dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """Execute an accepted plan, optionally continuing a previous attempt."""
         if max_iterations < 1:
             raise ValueError("max_iterations must be at least 1")
+        if start_iteration < 1:
+            raise ValueError("start_iteration must be at least 1")
         metrics_logger = metrics_logger or MetricsLogger()
         workspace = self.executor.workspace_root
         executor_result: Dict[str, Any] = {}
         feedback = initial_feedback
         attempts = []
         iterations = 0
-        for iterations in range(1, max_iterations + 1):
+        if not resume_attempt:
+            prior_attempt = None
+        for iterations in range(start_iteration, max_iterations + 1):
+            self._current_iteration = iterations
             start = perf_counter()
             try:
                 executor_result = self.executor.execute(
@@ -100,7 +206,10 @@ class DualLLMRouterOrchestrator:
                     metrics_logger=metrics_logger,
                     execute_tools=execute_tools,
                     feedback=feedback,
+                    on_progress=self._checkpoint_progress,
+                    prior_attempt=prior_attempt,
                 )
+                prior_attempt = None
             except Exception as exc:
                 failure = {
                     "status": "execution_failed",
@@ -134,10 +243,33 @@ class DualLLMRouterOrchestrator:
                     verification=report,
                     feedback=feedback,
                 )
-            if executor_result.get("success", False):
+            succeeded = bool(executor_result.get("success", False))
+            next_feedback = feedback
+            if not succeeded and iterations < max_iterations:
+                next_feedback = feedback_builder(str(workspace), report)
+            executor_result["attempts"] = attempts
+            self._merge_checkpoint(
+                {
+                    "boundary": "verification_finished",
+                    "status": "completed" if succeeded else (
+                        "failed" if iterations >= max_iterations else "running"
+                    ),
+                    "iterations": iterations,
+                    "attempts": attempts,
+                    "feedback": next_feedback,
+                    "execution_plan": executor_result.get("execution_plan"),
+                    "tool_results": executor_result.get("tool_results") or [],
+                    "executor_result": executor_result,
+                    "workspace_hash": workspace_hash(workspace),
+                    "execute_tools": execute_tools,
+                    "max_iterations": max_iterations,
+                    "task_spec": task_spec.model_dump(),
+                    "metrics": metrics_logger.summary(),
+                }
+            )
+            if succeeded:
                 break
-            if iterations < max_iterations:
-                feedback = feedback_builder(str(workspace), report)
+            feedback = next_feedback
 
         executor_result["attempts"] = attempts
         status = "completed" if executor_result.get("success", False) else "failed"
@@ -203,6 +335,60 @@ class DualLLMRouterOrchestrator:
             last_error or "planning failed",
             metrics_logger,
             _PLANNER_ATTEMPTS,
+        )
+
+    def _checkpoint_progress(self, boundary: str, payload: Dict[str, Any]) -> None:
+        self._merge_checkpoint(
+            {
+                "boundary": boundary,
+                "status": "running",
+                "iterations": getattr(self, "_current_iteration", 0),
+                "execution_plan": payload.get("execution_plan"),
+                "tool_results": payload.get("tool_results") or [],
+                "workspace_hash": workspace_hash(self.executor.workspace_root),
+            }
+        )
+
+    def _merge_checkpoint(self, updates: Dict[str, Any]) -> None:
+        path_root = self.executor.workspace_root
+        try:
+            record = load_checkpoint(path_root)
+        except FileNotFoundError:
+            record = {"schema_version": 1}
+        record.update(updates)
+        save_checkpoint(path_root, record)
+
+    def _checkpoint_plan(
+        self,
+        *,
+        user_prompt: str,
+        issue_text: Optional[str],
+        execute_tools: bool,
+        max_iterations: int,
+        planned: Dict[str, Any],
+    ) -> None:
+        task_spec: TaskSpec = planned["task_spec_model"]
+        save_checkpoint(
+            self.executor.workspace_root,
+            {
+                "boundary": "plan_accepted",
+                "status": "running",
+                "user_prompt": user_prompt,
+                "issue_text": issue_text,
+                "execute_tools": execute_tools,
+                "max_iterations": max_iterations,
+                "task_spec": task_spec.model_dump(),
+                "planner_attempts": planned.get("planner_attempts"),
+                "planner_accuracy": planned.get("planner_accuracy"),
+                "planner_disagreements": planned.get("planner_disagreements") or [],
+                "workspace_hash": workspace_hash(self.executor.workspace_root),
+                "iterations": 0,
+                "attempts": [],
+                "feedback": None,
+                "execution_plan": None,
+                "tool_results": [],
+                "executor_result": None,
+            },
         )
 
     def _planning_failed(

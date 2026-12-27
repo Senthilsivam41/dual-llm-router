@@ -32,6 +32,8 @@ def apply_patch(
     parts = [part for part in relative_path.parts if part not in ("", ".")]
     if not parts:
         return {"success": False, "error": "file_path must name a file"}
+    if parts[0] == ".execution":
+        return {"success": False, "error": "Refusing to write execution checkpoint state"}
 
     directory_flags = _secure_open_flags()
     if directory_flags is None:

@@ -106,7 +106,7 @@ def workspace_listing(workspace: str) -> str:
     names = [
         str(path.relative_to(root))
         for path in sorted(root.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts
+        if path.is_file() and "__pycache__" not in path.parts and ".execution" not in path.parts
     ]
     return "\n".join(f"- {name}" for name in names) or "(no files)"
 

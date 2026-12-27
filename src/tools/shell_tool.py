@@ -45,6 +45,8 @@ def _validate_command_paths(args: list[str], workspace_root: str) -> Optional[st
             str(candidate), workspace_root
         ):
             return f"Path argument escapes workspace: '{argument}'"
+        if ".execution" in Path(argument).parts:
+            return "Refusing to touch execution checkpoint state"
 
     return None
 

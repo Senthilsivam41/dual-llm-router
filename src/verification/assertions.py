@@ -98,7 +98,7 @@ def load_test_sources(workspace: str) -> list[tuple[str, str]]:
     if not root.exists():
         return sources
     for path in sorted(root.rglob("*.py")):
-        if "__pycache__" in path.parts:
+        if "__pycache__" in path.parts or ".execution" in path.parts:
             continue
         sources.append((str(path.relative_to(root)), path.read_text(encoding="utf-8")))
     return sources
