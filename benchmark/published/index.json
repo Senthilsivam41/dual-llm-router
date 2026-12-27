@@ -1,5 +1,12 @@
 [
   {
+    "timestamp": "20261227_163048Z",
+    "file": "benchmark_results_20261227_163048Z.md",
+    "commit": "daa5c24",
+    "suite": "easy",
+    "success_rate": "0.8333"
+  },
+  {
     "timestamp": "20261115_084853Z",
     "file": "benchmark_results_20261115_084853Z.md",
     "commit": "8c6d37e",
