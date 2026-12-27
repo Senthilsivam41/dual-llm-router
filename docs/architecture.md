@@ -80,6 +80,7 @@ flowchart TD
 
 - **Planner correction.** If the first response cannot be parsed or validated, or its report checks fail validation against `issue.md`, the router adds the error to the planner prompt and asks for a corrected `TaskSpec`. A second rejection ends the run with `planning_failed`. See [Planner validation](../src/orchestrator.py#L113).
 - **Executor retry.** After a failed attempt, the router passes the accepted `TaskSpec` back to the executor with available pytest output, checks whose expected values were missing from passing assertions, and a bounded snapshot of the current workspace. The executor works from the files left by the previous attempt. `max_iterations` counts total executor attempts and defaults to one. The issue-to-fix showcase allows three. An exception from the executor ends the run with `execution_failed`. See [Orchestrator](../src/orchestrator.py#L39), [Feedback builder](../src/verification/feedback.py#L52), and [Showcase](../src/showcase/session.py#L82).
+- **Durable recovery.** After a plan is accepted, the orchestrator writes `.execution/checkpoint.json` when the plan is accepted, after executor tools finish, and after verification. `DualLLMRouterOrchestrator.resume()` continues from that record and reuses the accepted `TaskSpec`. If the workspace hash still matches, completed tool actions are not applied again.
 
 ## Co-evolution loop
 

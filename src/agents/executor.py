@@ -66,8 +66,18 @@ class ExecutorAgent:
         metrics_logger: MetricsLogger = None,
         execute_tools: bool = True,
         feedback: Optional[str] = None,
+        on_progress: Callable[[str, Dict[str, Any]], None] | None = None,
+        prior_attempt: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         start_time = time.time()
+        if prior_attempt is not None:
+            return self._verify_prior_attempt(
+                task_spec,
+                prior_attempt,
+                execute_tools=execute_tools,
+                on_progress=on_progress,
+                started_at=start_time,
+            )
 
         file_context = target_file_context(self.workspace_root, task_spec.target_files)
         checks_block = ""
@@ -199,6 +209,76 @@ class ExecutorAgent:
                     })
                     all_tools_succeeded = False
 
+        if on_progress is not None:
+            on_progress(
+                "executor_attempt_finished",
+                {
+                    "execution_plan": execution_plan,
+                    "tool_results": tool_results,
+                    "tools_succeeded": all_tools_succeeded,
+                },
+            )
+
+        return self._complete_attempt(
+            task_spec,
+            execution_plan=execution_plan,
+            tool_results=tool_results,
+            all_tools_succeeded=all_tools_succeeded,
+            execute_tools=execute_tools,
+            elapsed=elapsed,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            provider_cost=provider_cost,
+        )
+
+    def _verify_prior_attempt(
+        self,
+        task_spec: TaskSpec,
+        prior_attempt: Dict[str, Any],
+        *,
+        execute_tools: bool,
+        on_progress: Callable[[str, Dict[str, Any]], None] | None,
+        started_at: float,
+    ) -> Dict[str, Any]:
+        execution_plan = prior_attempt.get("execution_plan") or {}
+        tool_results = list(prior_attempt.get("tool_results") or [])
+        all_tools_succeeded = all(
+            bool((item.get("result") or {}).get("success", False)) for item in tool_results
+        ) if tool_results else True
+        if on_progress is not None:
+            on_progress(
+                "executor_attempt_finished",
+                {
+                    "execution_plan": execution_plan,
+                    "tool_results": tool_results,
+                    "tools_succeeded": all_tools_succeeded,
+                },
+            )
+        return self._complete_attempt(
+            task_spec,
+            execution_plan=execution_plan,
+            tool_results=tool_results,
+            all_tools_succeeded=all_tools_succeeded,
+            execute_tools=execute_tools,
+            elapsed=time.time() - started_at,
+            prompt_tokens=0,
+            completion_tokens=0,
+            provider_cost=0.0,
+        )
+
+    def _complete_attempt(
+        self,
+        task_spec: TaskSpec,
+        *,
+        execution_plan: Dict[str, Any],
+        tool_results: List[Dict[str, Any]],
+        all_tools_succeeded: bool,
+        execute_tools: bool,
+        elapsed: float,
+        prompt_tokens: int,
+        completion_tokens: int,
+        provider_cost: float | None,
+    ) -> Dict[str, Any]:
         # Verify only facts this process can observe. LLM-authored
         # verification_results are claims, not trusted evidence.
         if self.attempt_verifier is not None:

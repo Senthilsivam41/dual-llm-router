@@ -16,7 +16,12 @@ def workspace_snapshot(workspace: str, limit: int = _SNAPSHOT_LIMIT) -> str:
     chunks: list[str] = []
     used = 0
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or "__pycache__" in path.parts or path.suffix not in {".py", ".md", ".txt"}:
+        if (
+            not path.is_file()
+            or "__pycache__" in path.parts
+            or ".execution" in path.parts
+            or path.suffix not in {".py", ".md", ".txt"}
+        ):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         if len(text) > _FILE_LIMIT:
